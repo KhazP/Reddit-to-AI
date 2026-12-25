@@ -30,6 +30,7 @@ if (window.__redditToAiScraperInitialized) {
     minDelay: 1000,
     batchSize: 100,
     maxRetries: 3,
+    maxRetryAfter: 60000,
     maxNestedMoreRounds: 50
   };
 
@@ -364,24 +365,28 @@ if (window.__redditToAiScraperInitialized) {
     };
   }
 
+  // The only retry layer for Reddit requests.
   async function fetchWithRetry(url, retries = RATE_LIMIT.maxRetries) {
     let lastError = null;
     for (let i = 0; i < retries; i++) {
+      let waitTime = Math.pow(2, i) * 1000;
       try {
         const res = await fetch(url, { headers: { Accept: 'application/json' } });
+        if (res.ok) return await res.json();
+        lastError = new Error(describeRedditHttpError(res.status));
+        lastError.status = res.status;
+        if ([401, 403, 404, 451].includes(res.status)) break;
         if (res.status === 429) {
-          const waitTime = Math.pow(2, i + 1) * 1000;
-          console.log(`Reddit to AI: Rate limited, waiting ${waitTime}ms...`);
-          await delay(waitTime);
-          continue;
+          const retryAfter = Number(res.headers?.get?.('retry-after')) * 1000;
+          waitTime = retryAfter > 0 ? retryAfter : Math.pow(2, i + 1) * 1000;
+          if (waitTime > RATE_LIMIT.maxRetryAfter) break;
+          console.log(`Reddit to AI: Rate limited, retry delay ${waitTime}ms.`);
         }
-        if (!res.ok) throw new Error(describeRedditHttpError(res.status));
-        return await res.json();
       } catch (error) {
         lastError = error;
-        if (i < retries - 1) {
-          await delay(Math.pow(2, i) * 1000);
-        }
+      }
+      if (i < retries - 1) {
+        await delay(waitTime);
       }
     }
     throw lastError || new Error('Max retries exceeded');
@@ -409,7 +414,7 @@ if (window.__redditToAiScraperInitialized) {
       }
 
       try {
-        const result = await fetchMoreBatchWithRetry(batch, includeHidden);
+        const result = await fetchMoreBatch(batch, includeHidden);
         allComments.push(...result.comments);
         if (result.nestedMoreIds.length > 0 && nestedRounds.count < RATE_LIMIT.maxNestedMoreRounds) {
           nestedRounds.count += 1;
@@ -418,6 +423,10 @@ if (window.__redditToAiScraperInitialized) {
       } catch (error) {
         console.warn('Reddit to AI: morechildren batch failed after retries:', error.message, batch);
         failedIds.push(...batch);
+        if (error.status === 429) {
+          // Still rate limited: keep the rest for Resume instead of sending more.
+          failedIds.push(...queue.splice(0).flat());
+        }
       }
 
       if (queue.length > 0) {
@@ -440,21 +449,6 @@ if (window.__redditToAiScraperInitialized) {
     for (let i = 0; i < clean.length; i += RATE_LIMIT.batchSize) {
       queue.push(clean.slice(i, i + RATE_LIMIT.batchSize));
     }
-  }
-
-  async function fetchMoreBatchWithRetry(ids, includeHidden) {
-    let lastError = null;
-    for (let attempt = 0; attempt < RATE_LIMIT.maxRetries; attempt++) {
-      try {
-        return await fetchMoreBatch(ids, includeHidden);
-      } catch (error) {
-        lastError = error;
-        if (attempt < RATE_LIMIT.maxRetries - 1) {
-          await delay(Math.pow(2, attempt + 1) * 1000);
-        }
-      }
-    }
-    throw lastError || new Error('morechildren request failed');
   }
 
   async function fetchMoreBatch(ids, includeHidden) {
