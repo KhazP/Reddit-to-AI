@@ -93,6 +93,7 @@ function createContext({ fetchHandler, seed = {} } = {}) {
     console,
     URL,
     URLSearchParams,
+    AbortController,
     Set,
     Math,
     Date,

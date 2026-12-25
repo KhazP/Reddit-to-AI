@@ -48,6 +48,7 @@ function createContext({ seed = {}, ackResponse = { started: true } } = {}) {
     console: { log() {}, debug() {}, warn() {}, error() {} },
     URL,
     URLSearchParams,
+    AbortController,
     Date,
     crypto: { randomUUID: () => 'scrape-1' },
     importScripts() {},

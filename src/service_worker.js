@@ -704,7 +704,7 @@ async function handleScrapeRequest(request, sender) {
       tabId: targetTabId,
       stopRequested: false,
       storageOption: 'persistent',
-      abortController: null
+      abortController: new AbortController()
     };
 
     try {
@@ -727,7 +727,7 @@ async function handleScrapeRequest(request, sender) {
       };
       await setStorage(chrome.storage.session, { [SCRAPE_CONTEXT_KEY]: context });
 
-      const data = await scrapeThreadFromUrl(request.threadUrl, effectiveSettings, request.filters || {});
+      const data = await scrapeThreadFromUrl(request.threadUrl, effectiveSettings, request.filters || {}, currentScrape.abortController.signal);
 
       if (currentScrape.stopRequested) {
         throw new Error('Scraping stopped by user.');
@@ -828,7 +828,7 @@ async function handleScrapeRequest(request, sender) {
     tabId: activeTab.id,
     stopRequested: false,
     storageOption: 'persistent',
-    abortController: null
+    abortController: new AbortController()
   };
 
   setScrapingState({ lastScrapedTabId: activeTab.id });
@@ -974,9 +974,10 @@ async function resumeBatchScrape(batch) {
     tabId: null,
     stopRequested: false,
     storageOption: 'persistent',
-    abortController: null
+    abortController: new AbortController()
   };
 
+  const { signal } = currentScrape.abortController;
   const urls = batch.urls;
   const initialIndex = typeof batch.currentIndex === 'number' ? batch.currentIndex : 0;
 
@@ -1013,15 +1014,17 @@ async function resumeBatchScrape(batch) {
         status: 'running',
         batch: { current: i + 1, total: urls.length }
       });
-      const thread = await scrapeThreadFromUrl(urls[i], effectiveSettings, batchFilters);
+      const thread = await scrapeThreadFromUrl(urls[i], effectiveSettings, batchFilters, signal);
+      throwIfStopped(signal);
       threads.push(thread);
 
       batch.currentIndex = i + 1;
       batch.threads = threads;
       await setStorage(chrome.storage.local, { activeBatch: batch });
 
-      await delay(900);
+      await delay(900, signal);
     }
+    throwIfStopped(signal);
 
     await removeStorage(chrome.storage.local, ['activeBatch']);
 
@@ -1863,14 +1866,17 @@ function broadcastScrapingState() {
 }
 
 async function stopActiveScrape() {
+  // Before any await, so a running batch cannot write activeBatch back afterwards.
+  if (currentScrape) {
+    currentScrape.stopRequested = true;
+    currentScrape.abortController?.abort();
+  }
   // Awaited so a stop cannot lose a race with the auto-resume on the next wake-up.
   await removeStorage(chrome.storage.local, ['activeBatch'])
     .catch(error => console.warn('Reddit to AI: Failed to clear activeBatch:', error));
   await clearScrapeContext();
   if (!currentScrape) return;
-  currentScrape.stopRequested = true;
   setScrapingState({ message: chrome.i18n.getMessage('sw_status_stop_requested') || 'Stop requested.', percentage: scrapingState.percentage });
-  if (currentScrape.abortController) currentScrape.abortController.abort();
   if (typeof currentScrape.tabId === 'number') {
     chrome.tabs.sendMessage(
       currentScrape.tabId,
@@ -2209,7 +2215,7 @@ function normalizeBatchUrls(urls) {
     }))].slice(0, 10);
 }
 
-async function scrapeThreadFromUrl(url, settings, filters) {
+async function scrapeThreadFromUrl(url, settings, filters, signal) {
   setScrapingState({
     message: chrome.i18n.getMessage('panel_phase_fetch') || 'Fetching thread data...',
     percentage: 30,
@@ -2218,7 +2224,7 @@ async function scrapeThreadFromUrl(url, settings, filters) {
   });
   const sortMode = filters.redditSortMode || settings.redditSortMode || 'confidence';
   const jsonUrl = buildRedditJsonUrl(url, sortMode, filters.scrapeDepth || settings.scrapeDepth || 10);
-  const response = await fetchJsonWithRetry(jsonUrl);
+  const response = await fetchJsonWithRetry(jsonUrl, 3, signal);
   const postData = response?.[0]?.data?.children?.[0]?.data;
   const commentsData = response?.[1]?.data?.children || [];
   if (!postData) throw new Error(`Could not scrape ${url}`);
@@ -2232,7 +2238,7 @@ async function scrapeThreadFromUrl(url, settings, filters) {
 
   const moreIds = [];
   const roots = parseBackgroundComments(commentsData, Boolean(filters.includeHidden), filters.scrapeDepth || settings.scrapeDepth || 10, moreIds);
-  const moreResult = await fetchMoreChildrenBackground(postData.name, moreIds, Boolean(filters.includeHidden), sortMode);
+  const moreResult = await fetchMoreChildrenBackground(postData.name, moreIds, Boolean(filters.includeHidden), sortMode, signal);
   const merged = mergeAdditionalComments(roots, moreResult.comments, postData.name).roots;
 
   setScrapingState({
@@ -2264,26 +2270,33 @@ function buildRedditJsonUrl(inputUrl, sortMode, depth) {
   return R2AIRedditParser.buildRedditJsonUrl(inputUrl, sortMode, depth);
 }
 
-async function fetchJsonWithRetry(url, retries = 3) {
+function throwIfStopped(signal) {
+  if (signal?.aborted) throw new Error('Scraping stopped by user.');
+}
+
+async function fetchJsonWithRetry(url, retries = 3, signal) {
   let lastError = null;
   for (let attempt = 0; attempt < retries; attempt++) {
+    throwIfStopped(signal);
     try {
-      const response = await fetch(url, { headers: { Accept: 'application/json' } });
+      const response = await fetch(url, { headers: { Accept: 'application/json' }, signal });
       if (response.status === 429) {
-        await delay(Math.pow(2, attempt + 1) * 1000);
+        await delay(Math.pow(2, attempt + 1) * 1000, signal);
         continue;
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return await response.json();
     } catch (error) {
+      throwIfStopped(signal);
       lastError = error;
-      if (attempt < retries - 1) await delay(Math.pow(2, attempt) * 1000);
+      if (attempt < retries - 1) await delay(Math.pow(2, attempt) * 1000, signal);
     }
   }
+  throwIfStopped(signal);
   throw lastError || new Error('Fetch failed');
 }
 
-async function fetchMoreChildrenBackground(threadId, moreIds, includeHidden, sortMode) {
+async function fetchMoreChildrenBackground(threadId, moreIds, includeHidden, sortMode, signal) {
   const comments = [];
   const failedIds = [];
   const queue = [];
@@ -2291,6 +2304,7 @@ async function fetchMoreChildrenBackground(threadId, moreIds, includeHidden, sor
   enqueueMoreIds(moreIds, queue, seen);
 
   while (queue.length > 0) {
+    throwIfStopped(signal);
     const batch = queue.shift();
     try {
       const params = new URLSearchParams({
@@ -2301,7 +2315,7 @@ async function fetchMoreChildrenBackground(threadId, moreIds, includeHidden, sor
         limit_children: 'false',
         sort: sortMode || 'confidence'
       });
-      const data = await fetchJsonWithRetry(`https://www.reddit.com/api/morechildren.json?${params.toString()}`);
+      const data = await fetchJsonWithRetry(`https://www.reddit.com/api/morechildren.json?${params.toString()}`, 3, signal);
       const things = data?.json?.data?.things || [];
       const nestedMore = [];
       for (const thing of things) {
@@ -2314,10 +2328,11 @@ async function fetchMoreChildrenBackground(threadId, moreIds, includeHidden, sor
       }
       enqueueMoreIds(nestedMore, queue, seen);
     } catch (error) {
+      throwIfStopped(signal);
       console.warn('Batch morechildren fetch failed:', error);
       failedIds.push(...batch);
     }
-    if (queue.length > 0) await delay(1000);
+    if (queue.length > 0) await delay(1000, signal);
   }
 
   return { comments, failedIds };
@@ -2425,8 +2440,13 @@ function createId() {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 }
 
-function delay(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+// Ends early when `signal` aborts; callers then check it with throwIfStopped.
+function delay(ms, signal) {
+  return new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    setTimeout(resolve, ms);
+    signal?.addEventListener('abort', resolve, { once: true });
+  });
 }
 
 const KNOWN_SELECTOR_PLATFORMS = ['gemini', 'chatgpt', 'claude', 'aistudio', 'deepseek', 'groq', 'custom'];
