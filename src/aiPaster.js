@@ -40,23 +40,7 @@ async function initPaster() {
 
 async function getPendingPastePayload() {
     const response = await sendRuntimeMessage({ action: 'getPendingPasteData' });
-    if (response?.payload) return response.payload;
-
-    // Backward compatibility for older stored data.
-    const { redditThreadData } = await chrome.storage.local.get('redditThreadData');
-    if (!redditThreadData) return null;
-    const settings = await chrome.storage.sync.get(['defaultPromptTemplate', 'mediaMode']);
-    const template = settings.defaultPromptTemplate || (t('default_prompt_template') || 'Please analyze the following Reddit thread.\n\n{content}');
-    const promptText = window.R2AIPrompt
-        ? R2AIPrompt.buildPromptText(redditThreadData, template, { mediaMode: settings.mediaMode || 'attach' })
-        : buildLegacyPromptText(redditThreadData, template);
-    return {
-        data: redditThreadData,
-        promptText,
-        mediaMode: settings.mediaMode || 'attach',
-        timestamp: redditThreadData.timestamp || Date.now(),
-        pasteId: String(redditThreadData.timestamp || Date.now())
-    };
+    return response?.payload || null;
 }
 
 async function attemptPaste(payload) {
@@ -571,32 +555,6 @@ async function pasteImages(inputEl, imageUrls) {
     }
 
     return { attempted, fetched, pasted, failures };
-}
-
-function buildLegacyPromptText(data, template) {
-    const sections = [];
-    sections.push(`Thread Title: ${data.post?.title || ''}`);
-    sections.push(`Subreddit: r/${data.post?.subreddit || 'unknown'}`);
-    sections.push(`Author: u/${data.post?.author || 'unknown'}`);
-    sections.push('');
-    sections.push('--- POST CONTENT ---');
-    sections.push(data.post?.content || '[No body content]');
-    sections.push('');
-    sections.push('--- COMMENTS ---');
-    sections.push(formatLegacyComments(data.comments || []));
-    return template.replace('{content}', sections.join('\n'));
-}
-
-function formatLegacyComments(comments) {
-    const lines = [];
-    function process(comment, depth) {
-        const indent = '  '.repeat(Math.min(depth, 6));
-        const text = String(comment.text || '').replace(/\s+/g, ' ').trim();
-        if (text) lines.push(`${indent}[${comment.author || '[deleted]'}]: ${text}`);
-        (comment.replies || []).forEach(reply => process(reply, depth + 1));
-    }
-    comments.forEach(comment => process(comment, 0));
-    return lines.join('\n\n');
 }
 
 function sendRuntimeMessage(message) {

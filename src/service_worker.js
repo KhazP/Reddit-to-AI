@@ -106,6 +106,11 @@ chrome.runtime.onInstalled.addListener((details) => {
   console.debug('Reddit to AI installed.');
   // First run only: never re-open the welcome page on an extension update.
   if (details?.reason === 'install') openWelcomePage();
+  // Older versions kept a second copy of the last thread that AI pages could auto-paste.
+  if (details?.reason === 'update') {
+    removeStorage(chrome.storage.local, [LEGACY_THREAD_KEY])
+      .catch(error => console.warn('Reddit to AI: Failed to remove legacy thread copy:', error));
+  }
   globalThis.R2AITelemetry?.init();
   syncSelectors().catch(err => console.error('Selector sync on installed failed:', err));
   registerAllCustomOrigins().catch(err => console.error('Failed to register custom origins on installed:', err));
@@ -1142,10 +1147,6 @@ async function savePreviewData(data, settings, extra = {}) {
     await removeStorage(otherArea, [PREVIEW_STORAGE_KEY, PASTE_STORAGE_KEY, LEGACY_THREAD_KEY])
       .catch(error => console.warn('Reddit to AI: Failed to clear stale storage area:', error));
   }
-  if (settings.dataStorageOption === 'persistent') {
-    await setStorage(chrome.storage.local, { [LEGACY_THREAD_KEY]: data })
-      .catch(error => console.warn('Reddit to AI: Failed to persist legacy thread copy:', error));
-  }
   globalThis.R2AITelemetry?.record('ext_extract');
   return payload;
 }
@@ -1187,9 +1188,6 @@ async function sendPromptToAi(request) {
     await setStorage(pasteArea, { [PASTE_STORAGE_KEY]: pastePayload });
     if (otherPasteArea !== pasteArea) {
       await removeStorage(otherPasteArea, [PASTE_STORAGE_KEY]);
-    }
-    if (storageOption === 'persistent') {
-      await setStorage(chrome.storage.local, { [LEGACY_THREAD_KEY]: pastePayload.data });
     }
 
     const aiUrl = await getAiUrl(pastePayload.aiProvider);
