@@ -47,6 +47,7 @@ function createContext() {
     console,
     URL,
     URLSearchParams,
+    AbortController,
     Set,
     Math,
     Date,
